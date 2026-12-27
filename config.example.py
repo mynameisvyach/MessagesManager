@@ -1,0 +1,21 @@
+# Скопируйте этот файл в config.py и заполните настройки.
+from datetime import timedelta
+
+BOT_TOKEN = ''
+ADMIN_ID = []
+PROXY_URL = None
+MODE_IDLE_SECONDS = 60
+COOKIE_FILES = {'tiktok': None, 'instagram': None, 'youtube': None, 'twitch': None}
+TELEGRAM_FILE_LIMIT_MB = 49
+MAX_CONCURRENT_DOWNLOADS = 1
+DOWNLOAD_TIMEOUT_SECONDS = 120
+MAX_SLIDESHOW_IMAGES = 35
+CHECK_UPDATES = True
+GREETING_COOLDOWN = timedelta(days=2)
+GIVE_ID_TIMEOUT_SECONDS = 1800
+MUSIC_COVER = True
+MUSIC_MAX_DURATION_SECONDS = 900
+MUSIC_JOB_TIMEOUT_SECONDS = 180
+FORUM_CHAT_ID = 0
+MUSIC_TOPIC_ID = 0
+IDEAS_TOPIC_ID = 0
