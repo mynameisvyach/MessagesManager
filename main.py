@@ -19,7 +19,8 @@ from aiogram import BaseMiddleware, Bot, Dispatcher, F, types
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
+from aiogram.exceptions import (TelegramAPIError, TelegramBadRequest, TelegramNetworkError,
+                                TelegramRetryAfter, TelegramServerError)
 from aiogram.filters import Command
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
@@ -1929,7 +1930,8 @@ def buttons(rows):
 
 def bot_commands():
     return [('greetings', 'Бизнес-приветствия'), ('give_id', 'ID собеседников'),
-            ('echo', 'Данные вложений'), ('encrypted_msg', 'Изменить текст')]
+            ('echo', 'Данные вложений'), ('encrypted_msg', 'Изменить текст'),
+            ('off', 'Выключить сервер')]
 
 
 async def show_greetings(uid, *, toggle=False):
@@ -1965,6 +1967,80 @@ async def open_tool(uid, name):
     elif name == 'give_id_stop':
         await toolbox.stop_ids(uid)
         await toolbox.notify(uid, 'Показ ID выключен.', section='give_id')
+
+
+# Only the latest prompt per administrator is valid, and only in this process.
+power_prompts: dict[int, tuple[str, int, float]] = {}
+
+
+@dp.message(Command('off'), F.chat.type == 'private')
+async def power_prompt(message: types.Message):
+    uid = message.from_user.id
+    if uid not in ADMIN_ID or message.chat.id != uid:
+        return
+    toolbox.close_mode(uid)
+    token = secrets.token_hex(12)
+    power_prompts.pop(uid, None)
+    prompt = await message.answer(
+        'Выключить сервер? Все службы остановятся. Подтверждение действует 60 секунд.',
+        reply_markup=buttons([[
+            ('Выключить', f'mm_off:yes:{token}', 'danger'),
+            ('Отмена', f'mm_off:no:{token}', 'primary'),
+        ]]),
+    )
+    power_prompts[uid] = (token, prompt.message_id, time.monotonic() + 60)
+
+
+def poweroff():
+    command = ['/usr/bin/systemctl', 'poweroff']
+    if os.geteuid() != 0:
+        command = ['/usr/bin/sudo', '-n', *command]
+    subprocess.run(command, check=True, timeout=10, stdin=subprocess.DEVNULL)
+
+
+@dp.callback_query(F.message.chat.type == 'private', F.data.startswith('mm_off:'))
+async def power_button(callback: types.CallbackQuery):
+    uid = callback.from_user.id
+    msg = callback.message
+    parts = callback.data.split(':')
+    pending = power_prompts.get(uid)
+    if (uid not in ADMIN_ID or not isinstance(msg, types.Message) or msg.chat.id != uid
+            or len(parts) != 3 or parts[1] not in ('yes', 'no') or not pending
+            or pending[:2] != (parts[2], msg.message_id) or time.monotonic() >= pending[2]):
+        await callback.answer('Подтверждение недействительно. Отправьте /off ещё раз.', show_alert=True)
+        return
+    # Consume before any await so simultaneous taps cannot execute twice.
+    del power_prompts[uid]
+    await callback.answer()
+    if parts[1] == 'no':
+        await msg.edit_text('Выключение отменено.')
+        return
+    await msg.edit_text('Выключаю сервер…')
+    try:
+        await asyncio.to_thread(poweroff)
+    except (OSError, subprocess.SubprocessError):
+        log.exception('Не удалось выключить сервер')
+        await msg.edit_text('Не удалось подтвердить выключение. Проверьте журнал messages-manager.service.')
+
+
+async def notify_started(bot: Bot):
+    async def send(uid):
+        delay = 5
+        while True:
+            try:
+                await bot.send_message(uid, 'Система запущена ✅', request_timeout=10)
+                return
+            except TelegramRetryAfter as exc:
+                wait = exc.retry_after
+            except (TelegramNetworkError, TelegramServerError, asyncio.TimeoutError):
+                wait = delay
+                delay = min(60, delay * 2)
+            except TelegramAPIError as exc:
+                log.warning('Уведомление о запуске не доставлено: %s', type(exc).__name__)
+                return
+            await asyncio.sleep(wait)
+
+    await asyncio.gather(*(send(uid) for uid in set(ADMIN_ID)))
 
 
 @dp.message(Command('echo', 'encrypted_msg', 'greetings', 'give_id'), F.chat.type == 'private')
@@ -2003,8 +2079,6 @@ async def startup(bot):
         extensions = BotExtensions(BASE_DIR, ADMIN_ID, config, toolbox)
         dp.callback_query.outer_middleware(extensions)
         dp.message.outer_middleware(extensions)
-    if config.CHECK_UPDATES:
-        await notify_ytdlp_status_on_startup(bot)
 
 
 async def shutdown():
@@ -2768,7 +2842,15 @@ async def main():
             log.warning('Не удалось обновить меню Telegram: %s', type(exc).__name__)
         await setup_profile(bot)
         await startup(bot)
-        await dp.start_polling(bot, close_bot_session=False)
+        tasks = [asyncio.create_task(notify_started(bot))]
+        if config.CHECK_UPDATES:
+            tasks.append(asyncio.create_task(notify_ytdlp_status_on_startup(bot)))
+        try:
+            await dp.start_polling(bot, close_bot_session=False)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
     finally:
         try:
             await shutdown()

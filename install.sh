@@ -227,6 +227,14 @@ if ! "$reuse_config"; then
     install -m 0600 -o "$user_name" -g "$group_name" "$stage/config.py" "$app_dir/config.py"
 fi
 
+# Only the exact shutdown command may run without a password.
+if [[ "$user_name" != root ]]; then
+    [[ -x /usr/bin/sudo && -x /usr/sbin/visudo ]] || fail 'Для /off установите пакет sudo.'
+    printf '#%s ALL=(root) NOPASSWD: /usr/bin/systemctl poweroff\n' "$(id -u "$user_name")" > "$stage/poweroff"
+    as_root /usr/sbin/visudo -cf "$stage/poweroff"
+    as_root install -o root -g root -m 0440 "$stage/poweroff" /etc/sudoers.d/messages-manager-poweroff
+fi
+
 cat > "$stage/$unit" <<UNIT
 [Unit]
 Description=Message Manager Telegram bot
